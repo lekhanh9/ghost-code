@@ -134,13 +134,10 @@ func loadCredentials(p12Path: String?, certPath: String?, keyPath: String?, pass
         SecIdentityCopyPrivateKey(identity, &key)
         return (cert, key)
     } else {
-        fputs("Warning: SecPKCS12Import failed with status \(status), using raw credentials\n", stderr)
-        return (SecCertificate(data: p12Data), SecKey(keyData: p12Data))
+        throw CLIError(description: "Failed to import PKCS#12 file at \(p12Path) (SecPKCS12Import status: \(status)).")
     }
     #else
-    let cert = SecCertificate(data: p12Data)
-    let key = SecKey(keyData: p12Data)
-    return (cert, key)
+    throw CLIError(description: "PKCS#12 import is only supported on macOS; use --cert and --key instead.")
     #endif
 }
 
