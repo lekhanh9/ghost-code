@@ -175,9 +175,10 @@ final class GhostSignerTests: XCTestCase {
         let signer = GhostSigner()
         try signer.signBundle(
             appURL: appDir,
-            cert: SecCertificate(),
-            key: SecKey(),
-            entitlements: ["get-task-allow": true]
+            rawCertificate: SigningFixtures.leafCertificate,
+            entitlements: ["get-task-allow": true],
+            teamID: SigningFixtures.teamID,
+            contentSigner: { _ in Data(repeating: 0xAB, count: 256) }
         )
 
         // Check _CodeSignature/CodeResources was created
@@ -389,9 +390,9 @@ final class GhostSignerTests: XCTestCase {
         try signer.signBundle(
             appURL: appDir,
             provisioningProfileURL: provURL,
-            cert: SecCertificate(),
-            key: SecKey(),
-            entitlements: nil
+            rawCertificate: SigningFixtures.leafCertificate,
+            entitlements: nil,
+            contentSigner: { _ in Data(repeating: 0xAB, count: 256) }
         )
 
         // 1. Verify embedded.mobileprovision was copied to bundle root
