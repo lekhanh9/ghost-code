@@ -71,6 +71,30 @@ public final class GhostSigner: @unchecked Sendable {
         }
     }
 
+    private struct ThinSigningContext {
+        let identifier: String
+        let effectiveIsAdHoc: Bool
+        let leaf: X509Certificate?
+        let leafCertificateDER: Data?
+        let xmlEntitlementsBlob: Data?
+        let derEntitlementsBlob: Data?
+        let requirementsBlob: Data?
+        let teamID: String?
+        let certificateChain: [Data]
+        let cmsSigner: PKCS7ContentSigner?
+        let getTaskAllow: Bool
+        let codeDirectoryMode: CodeDirectoryMode
+    }
+
+    private struct FatArchSlice {
+        let cpuType: UInt32
+        let cpuSubtype: UInt32
+        let offset: UInt64
+        let size: UInt64
+        let align: UInt32
+        let reserved: UInt32
+    }
+
     public func sign(
         binaryData: inout Data,
         identifier: String = "GhostCode",
@@ -92,16 +116,7 @@ public final class GhostSigner: @unchecked Sendable {
         let hasSigningKey = key != nil || rawPrivateKey != nil || contentSigner != nil
         let effectiveIsAdHoc = isAdHoc ?? (leafCertificateDER == nil || !hasSigningKey)
 
-        // 1. Determine base binary size (up to existing LC_CODE_SIGNATURE if present)
-        let baseBinaryEnd = getBaseBinarySize(from: binaryData)
-        let codeLimit = (baseBinaryEnd + 15) & ~15
-
-        // If binary is smaller than codeLimit, pad with zeroes up to 16-byte boundary
-        if binaryData.count < codeLimit {
-            binaryData.append(Data(repeating: 0, count: codeLimit - binaryData.count))
-        }
-
-        // 2. Build the slot blobs. The CodeDirectory hashes each of these whole, header included.
+        // Build the shared slot blobs & CMS signer once; each thin slice only differs by its Mach-O pages.
         var xmlEntitlementsBlob: Data? = nil
         var derEntitlementsBlob: Data? = nil
 
@@ -119,42 +134,6 @@ public final class GhostSigner: @unchecked Sendable {
             bundleID: identifier,
             subjectCommonName: subjectCommonName ?? leaf?.subjectCommonName
         )
-
-        // __TEXT vmsize and file type are unchanged by signature injection, so one read covers both passes.
-        let reader = try MachOReader(data: binaryData)
-        let execSegLimit = reader.textSegmentVMSize ?? 0
-        let isExecutableImage = reader.isExecutableImage
-        let getTaskAllow = entitlements?["get-task-allow"] as? Bool ?? false
-
-        let buildCodeDirectory = { (data: Data, hash: CodeDirectoryHash) in
-            CodeDirectoryBuilder.build(
-                binaryData: data,
-                codeLimit: codeLimit,
-                identifier: identifier,
-                requirementsBlob: requirementsBlob,
-                xmlEntitlementsBlob: xmlEntitlementsBlob,
-                derEntitlementsBlob: derEntitlementsBlob,
-                infoPlistData: infoPlistData,
-                resourceDirData: resourceDirData,
-                teamID: teamID,
-                execSegLimit: execSegLimit,
-                isExecutableImage: isExecutableImage,
-                getTaskAllow: getTaskAllow,
-                isAdHoc: effectiveIsAdHoc,
-                hash: hash
-            )
-        }
-
-        // Slot 0 holds the SHA-1 directory only in dual-hash mode; otherwise the SHA-256 directory
-        // is slot 0 itself and no alternate is emitted.
-        let primaryHash: CodeDirectoryHash = codeDirectoryMode == .dualHash ? .sha1 : .sha256
-
-        let buildCodeDirectories = { (data: Data) -> (primary: Data, alternate: Data?) in
-            let primary = buildCodeDirectory(data, primaryHash)
-            let alternate = codeDirectoryMode == .dualHash ? buildCodeDirectory(data, .sha256) : nil
-            return (primary, alternate)
-        }
-
         let cmsSigner = try resolveContentSigner(
             contentSigner: contentSigner,
             key: key,
@@ -162,14 +141,234 @@ public final class GhostSigner: @unchecked Sendable {
             leaf: leaf,
             isAdHoc: effectiveIsAdHoc
         )
+        let context = ThinSigningContext(
+            identifier: identifier,
+            effectiveIsAdHoc: effectiveIsAdHoc,
+            leaf: leaf,
+            leafCertificateDER: leafCertificateDER,
+            xmlEntitlementsBlob: xmlEntitlementsBlob,
+            derEntitlementsBlob: derEntitlementsBlob,
+            requirementsBlob: requirementsBlob,
+            teamID: teamID,
+            certificateChain: certificateChain,
+            cmsSigner: cmsSigner,
+            getTaskAllow: entitlements?["get-task-allow"] as? Bool ?? false,
+            codeDirectoryMode: codeDirectoryMode
+        )
+
+        if binaryData.count >= 4 {
+            let bigEndianMagic = Self.readBE32(from: binaryData, at: 0)
+            if bigEndianMagic == GhostCodeConstants.MachO.FAT_MAGIC
+                || bigEndianMagic == GhostCodeConstants.MachO.FAT_MAGIC_64 {
+                try signFatMachO(
+                    binaryData: &binaryData,
+                    magic: bigEndianMagic,
+                    infoPlistData: infoPlistData,
+                    resourceDirData: resourceDirData,
+                    context: context
+                )
+                return
+            }
+        }
+
+        try signThinMachO(
+            binaryData: &binaryData,
+            infoPlistData: infoPlistData,
+            resourceDirData: resourceDirData,
+            context: context
+        )
+    }
+
+    /// Signs each 64-bit Mach-O slice inside a universal/fat (`0xCAFEBABE` / `0xCAFEBABF`) container
+    /// and reassembles the container preserving per-slice CPU metadata and page alignment.
+    private func signFatMachO(
+        binaryData: inout Data,
+        magic: UInt32,
+        infoPlistData: Data?,
+        resourceDirData: Data?,
+        context: ThinSigningContext
+    ) throws {
+        guard binaryData.count >= 8 else {
+            throw MachOReader.Error.fileTooSmall
+        }
+        let is64BitFat = (magic == GhostCodeConstants.MachO.FAT_MAGIC_64)
+        let nfatArch = Self.readBE32(from: binaryData, at: 4)
+        guard nfatArch > 0, nfatArch < 64 else {
+            throw MachOReader.Error.malformedLoadCommand(offset: 4)
+        }
+
+        let entrySize = is64BitFat ? 32 : 20
+        let headerTableEnd = 8 + Int(nfatArch) * entrySize
+        guard binaryData.count >= headerTableEnd else {
+            throw MachOReader.Error.fileTooSmall
+        }
+
+        var slices: [FatArchSlice] = []
+        slices.reserveCapacity(Int(nfatArch))
+        for i in 0..<Int(nfatArch) {
+            let entryOffset = 8 + i * entrySize
+            let cpuType = Self.readBE32(from: binaryData, at: entryOffset)
+            let cpuSubtype = Self.readBE32(from: binaryData, at: entryOffset + 4)
+            let offset: UInt64
+            let size: UInt64
+            let align: UInt32
+            let reserved: UInt32
+            if is64BitFat {
+                offset = Self.readBE64(from: binaryData, at: entryOffset + 8)
+                size = Self.readBE64(from: binaryData, at: entryOffset + 16)
+                align = Self.readBE32(from: binaryData, at: entryOffset + 24)
+                reserved = Self.readBE32(from: binaryData, at: entryOffset + 28)
+            } else {
+                offset = UInt64(Self.readBE32(from: binaryData, at: entryOffset + 8))
+                size = UInt64(Self.readBE32(from: binaryData, at: entryOffset + 12))
+                align = Self.readBE32(from: binaryData, at: entryOffset + 16)
+                reserved = 0
+            }
+
+            guard offset >= UInt64(headerTableEnd),
+                  size >= 4,
+                  align <= 20,
+                  offset <= UInt64(binaryData.count),
+                  size <= UInt64(binaryData.count) - offset else {
+                throw MachOReader.Error.malformedLoadCommand(offset: entryOffset)
+            }
+
+            slices.append(FatArchSlice(
+                cpuType: cpuType,
+                cpuSubtype: cpuSubtype,
+                offset: offset,
+                size: size,
+                align: align,
+                reserved: reserved
+            ))
+        }
+
+        var signedSlices: [(meta: FatArchSlice, data: Data)] = []
+        var firstUnsupported32Magic: UInt32?
+        for slice in slices {
+            let start = Int(slice.offset)
+            let end = start + Int(slice.size)
+            var sliceData = binaryData.subdata(in: start..<end)
+            let sliceMagic = sliceData.withUnsafeBytes { raw in
+                UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+            }
+            if sliceMagic == MachOConstants.MH_MAGIC {
+                if firstUnsupported32Magic == nil {
+                    firstUnsupported32Magic = sliceMagic
+                }
+                continue
+            }
+            guard sliceMagic == MachOConstants.MH_MAGIC_64 else {
+                throw MachOReader.Error.invalidMagic(sliceMagic)
+            }
+            try signThinMachO(
+                binaryData: &sliceData,
+                infoPlistData: infoPlistData,
+                resourceDirData: resourceDirData,
+                context: context
+            )
+            signedSlices.append((meta: slice, data: sliceData))
+        }
+
+        guard !signedSlices.isEmpty else {
+            throw MachOReader.Error.invalidMagic(firstUnsupported32Magic ?? MachOConstants.MH_MAGIC)
+        }
+
+        let rebuiltHeaderEnd = 8 + signedSlices.count * entrySize
+        var output = Data(repeating: 0, count: rebuiltHeaderEnd)
+        Self.writeBE32(magic, to: &output, at: 0)
+        Self.writeBE32(UInt32(signedSlices.count), to: &output, at: 4)
+
+        for (idx, item) in signedSlices.enumerated() {
+            let alignBytes = 1 << Int(item.meta.align)
+            let alignedOffset = (output.count + alignBytes - 1) & ~(alignBytes - 1)
+            if alignedOffset > output.count {
+                output.append(Data(repeating: 0, count: alignedOffset - output.count))
+            }
+
+            let newOffset = output.count
+            let newSize = item.data.count
+            if !is64BitFat && (newOffset > Int(UInt32.max) || newSize > Int(UInt32.max)) {
+                throw MachOWriterError.offsetOverflow
+            }
+            output.append(item.data)
+
+            let entryOffset = 8 + idx * entrySize
+            Self.writeBE32(item.meta.cpuType, to: &output, at: entryOffset)
+            Self.writeBE32(item.meta.cpuSubtype, to: &output, at: entryOffset + 4)
+            if is64BitFat {
+                Self.writeBE64(UInt64(newOffset), to: &output, at: entryOffset + 8)
+                Self.writeBE64(UInt64(newSize), to: &output, at: entryOffset + 16)
+                Self.writeBE32(item.meta.align, to: &output, at: entryOffset + 24)
+                Self.writeBE32(item.meta.reserved, to: &output, at: entryOffset + 28)
+            } else {
+                Self.writeBE32(UInt32(newOffset), to: &output, at: entryOffset + 8)
+                Self.writeBE32(UInt32(newSize), to: &output, at: entryOffset + 12)
+                Self.writeBE32(item.meta.align, to: &output, at: entryOffset + 16)
+            }
+        }
+
+        binaryData = output
+    }
+
+    private func signThinMachO(
+        binaryData: inout Data,
+        infoPlistData: Data?,
+        resourceDirData: Data?,
+        context: ThinSigningContext
+    ) throws {
+        // 1. Determine base binary size (up to existing LC_CODE_SIGNATURE if present)
+        let baseBinaryEnd = getBaseBinarySize(from: binaryData)
+        let codeLimit = (baseBinaryEnd + 15) & ~15
+
+        // If binary is smaller than codeLimit, pad with zeroes up to 16-byte boundary
+        if binaryData.count < codeLimit {
+            binaryData.append(Data(repeating: 0, count: codeLimit - binaryData.count))
+        }
+
+        // __TEXT vmsize and file type are unchanged by signature injection, so one read covers both passes.
+        let reader = try MachOReader(data: binaryData)
+        let execSegLimit = reader.textSegmentVMSize ?? 0
+        let isExecutableImage = reader.isExecutableImage
+
+        let buildCodeDirectory = { (data: Data, hash: CodeDirectoryHash) in
+            CodeDirectoryBuilder.build(
+                binaryData: data,
+                codeLimit: codeLimit,
+                identifier: context.identifier,
+                requirementsBlob: context.requirementsBlob,
+                xmlEntitlementsBlob: context.xmlEntitlementsBlob,
+                derEntitlementsBlob: context.derEntitlementsBlob,
+                infoPlistData: infoPlistData,
+                resourceDirData: resourceDirData,
+                teamID: context.teamID,
+                execSegLimit: execSegLimit,
+                isExecutableImage: isExecutableImage,
+                getTaskAllow: context.getTaskAllow,
+                isAdHoc: context.effectiveIsAdHoc,
+                hash: hash
+            )
+        }
+
+        // Slot 0 holds the SHA-1 directory only in dual-hash mode; otherwise the SHA-256 directory
+        // is slot 0 itself and no alternate is emitted.
+        let primaryHash: CodeDirectoryHash = context.codeDirectoryMode == .dualHash ? .sha1 : .sha256
+
+        let buildCodeDirectories = { (data: Data) -> (primary: Data, alternate: Data?) in
+            let primary = buildCodeDirectory(data, primaryHash)
+            let alternate = context.codeDirectoryMode == .dualHash ? buildCodeDirectory(data, .sha256) : nil
+            return (primary, alternate)
+        }
 
         let buildCMSSignatureBlob = { (primaryCD: Data, alternateCD: Data?) throws -> Data? in
-            guard let cmsSigner, let leaf, let leafCertificateDER else {
+            guard let cmsSigner = context.cmsSigner,
+                  let leaf = context.leaf,
+                  let leafCertificateDER = context.leafCertificateDER else {
                 return nil
             }
             let primaryCDHash: Data
             let primarySHA256 = CryptoHelpers.sha256(primaryCD)
-            if codeDirectoryMode == .dualHash {
+            if context.codeDirectoryMode == .dualHash {
                 primaryCDHash = CryptoHelpers.sha1(primaryCD)
             } else {
                 primaryCDHash = Data(primarySHA256.prefix(CodeDirectoryHash.sha1.hashSize))
@@ -185,7 +384,7 @@ public final class GhostSigner: @unchecked Sendable {
 
             let request = PKCS7SignatureRequest(
                 content: primaryCD,
-                certificates: [leafCertificateDER] + certificateChain,
+                certificates: [leafCertificateDER] + context.certificateChain,
                 cdHashes: cdHashes,
                 sha256CDHash: sha256CDHash,
                 signatureAlgorithmOID: leaf.signatureAlgorithmOID,
@@ -200,9 +399,9 @@ public final class GhostSigner: @unchecked Sendable {
         let (initialCD, initialAlternateCD) = buildCodeDirectories(binaryData)
         let initialSuperBlob = SuperBlobBuilder.build(
             codeDirectory: initialCD,
-            requirementsBlob: requirementsBlob,
-            xmlEntitlementsBlob: xmlEntitlementsBlob,
-            derEntitlementsBlob: derEntitlementsBlob,
+            requirementsBlob: context.requirementsBlob,
+            xmlEntitlementsBlob: context.xmlEntitlementsBlob,
+            derEntitlementsBlob: context.derEntitlementsBlob,
             alternateCodeDirectory: initialAlternateCD,
             cmsSignatureBlob: try buildCMSSignatureBlob(initialCD, initialAlternateCD)
         )
@@ -217,9 +416,9 @@ public final class GhostSigner: @unchecked Sendable {
         let (finalCD, finalAlternateCD) = buildCodeDirectories(binaryData)
         let finalSuperBlob = SuperBlobBuilder.build(
             codeDirectory: finalCD,
-            requirementsBlob: requirementsBlob,
-            xmlEntitlementsBlob: xmlEntitlementsBlob,
-            derEntitlementsBlob: derEntitlementsBlob,
+            requirementsBlob: context.requirementsBlob,
+            xmlEntitlementsBlob: context.xmlEntitlementsBlob,
+            derEntitlementsBlob: context.derEntitlementsBlob,
             alternateCodeDirectory: finalAlternateCD,
             cmsSignatureBlob: try buildCMSSignatureBlob(finalCD, finalAlternateCD)
         )
@@ -230,6 +429,28 @@ public final class GhostSigner: @unchecked Sendable {
             binaryData.replaceSubrange(sigOffset..<binaryData.count, with: finalSuperBlob)
         } else {
             try MachOWriter.injectCodeSignature(into: &binaryData, signatureData: finalSuperBlob)
+        }
+    }
+
+    private static func readBE32(from data: Data, at offset: Int) -> UInt32 {
+        data.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
+    }
+
+    private static func readBE64(from data: Data, at offset: Int) -> UInt64 {
+        data.withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self)) }
+    }
+
+    private static func writeBE32(_ value: UInt32, to data: inout Data, at offset: Int) {
+        var bigEndian = value.bigEndian
+        withUnsafeBytes(of: &bigEndian) { bytes in
+            data.replaceSubrange(offset..<(offset + 4), with: bytes)
+        }
+    }
+
+    private static func writeBE64(_ value: UInt64, to data: inout Data, at offset: Int) {
+        var bigEndian = value.bigEndian
+        withUnsafeBytes(of: &bigEndian) { bytes in
+            data.replaceSubrange(offset..<(offset + 8), with: bytes)
         }
     }
 

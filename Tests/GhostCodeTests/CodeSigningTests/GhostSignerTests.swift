@@ -4,12 +4,12 @@ import XCTest
 private struct MissingCodeDirectoryError: Error {}
 
 final class GhostSignerTests: XCTestCase {
-    private func createMockBinary() -> Data {
+    private func createMockBinary(cpuSubtype: UInt32 = 0) -> Data {
         var data = Data()
         var header = MachHeader64(
             magic: MachOConstants.MH_MAGIC_64,
             cpuType: 0x0100000c, // ARM64
-            cpuSubtype: 0,
+            cpuSubtype: cpuSubtype,
             fileType: 2,         // MH_EXECUTE
             ncmds: 2,
             sizeofcmds: 144,
@@ -587,6 +587,162 @@ final class GhostSignerTests: XCTestCase {
         XCTAssertGreaterThan(teamOffset, 0, "distribution profile must yield a teamOffset")
         XCTAssertEqual(String(decoding: cd.subdata(in: teamOffset..<(teamOffset + 11)), as: UTF8.self), "PROFILETEAM")
         XCTAssertEqual(be32(12), GhostCodeConstants.CodeSigning.CS_ENTITLEMENTS_VALIDATED, "profile with get-task-allow false must not set the adhoc or task-allow bits")
+    }
+
+    private func createFatBinary(
+        slices: [(cpuType: UInt32, cpuSubtype: UInt32, align: UInt32, data: Data)],
+        magic: UInt32
+    ) -> Data {
+        let is64BitFat = (magic == GhostCodeConstants.MachO.FAT_MAGIC_64)
+        let entrySize = is64BitFat ? 32 : 20
+        var data = Data(repeating: 0, count: 8 + slices.count * entrySize)
+
+        func writeBE32(_ value: UInt32, at offset: Int) {
+            var be = value.bigEndian
+            withUnsafeBytes(of: &be) { data.replaceSubrange(offset..<(offset + 4), with: $0) }
+        }
+        func writeBE64(_ value: UInt64, at offset: Int) {
+            var be = value.bigEndian
+            withUnsafeBytes(of: &be) { data.replaceSubrange(offset..<(offset + 8), with: $0) }
+        }
+
+        writeBE32(magic, at: 0)
+        writeBE32(UInt32(slices.count), at: 4)
+
+        for (index, slice) in slices.enumerated() {
+            let alignBytes = 1 << Int(slice.align)
+            let alignedOffset = (data.count + alignBytes - 1) & ~(alignBytes - 1)
+            if alignedOffset > data.count {
+                data.append(Data(repeating: 0, count: alignedOffset - data.count))
+            }
+            let sliceOffset = data.count
+            data.append(slice.data)
+
+            let entryOffset = 8 + index * entrySize
+            writeBE32(slice.cpuType, at: entryOffset)
+            writeBE32(slice.cpuSubtype, at: entryOffset + 4)
+            if is64BitFat {
+                writeBE64(UInt64(sliceOffset), at: entryOffset + 8)
+                writeBE64(UInt64(slice.data.count), at: entryOffset + 16)
+                writeBE32(slice.align, at: entryOffset + 24)
+                writeBE32(0, at: entryOffset + 28)
+            } else {
+                writeBE32(UInt32(sliceOffset), at: entryOffset + 8)
+                writeBE32(UInt32(slice.data.count), at: entryOffset + 12)
+                writeBE32(slice.align, at: entryOffset + 16)
+            }
+        }
+
+        return data
+    }
+
+    private func verifySignedFatContainer(
+        _ signedData: Data,
+        expectedMagic: UInt32,
+        expectedSubtypes: [UInt32],
+        expectedAlign: UInt32,
+        expectedIdentifier: String
+    ) throws {
+        let is64BitFat = (expectedMagic == GhostCodeConstants.MachO.FAT_MAGIC_64)
+        let entrySize = is64BitFat ? 32 : 20
+
+        func readBE32(_ offset: Int) -> UInt32 {
+            signedData.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
+        }
+        func readBE64(_ offset: Int) -> UInt64 {
+            signedData.withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self)) }
+        }
+
+        XCTAssertEqual(readBE32(0), expectedMagic)
+        XCTAssertEqual(Int(readBE32(4)), expectedSubtypes.count)
+
+        let alignBytes = 1 << Int(expectedAlign)
+        var previousEnd = 8 + expectedSubtypes.count * entrySize
+
+        for (index, expectedSubtype) in expectedSubtypes.enumerated() {
+            let entryOffset = 8 + index * entrySize
+            let cpuSubtype = readBE32(entryOffset + 4)
+            let sliceOffset = is64BitFat ? Int(readBE64(entryOffset + 8)) : Int(readBE32(entryOffset + 8))
+            let sliceSize = is64BitFat ? Int(readBE64(entryOffset + 16)) : Int(readBE32(entryOffset + 12))
+            let align = is64BitFat ? readBE32(entryOffset + 24) : readBE32(entryOffset + 16)
+
+            XCTAssertEqual(cpuSubtype, expectedSubtype)
+            XCTAssertEqual(align, expectedAlign)
+            XCTAssertEqual(sliceOffset % alignBytes, 0)
+            XCTAssertGreaterThanOrEqual(sliceOffset, previousEnd)
+            XCTAssertLessThanOrEqual(sliceOffset + sliceSize, signedData.count)
+            previousEnd = sliceOffset + sliceSize
+
+            let sliceData = signedData.subdata(in: sliceOffset..<(sliceOffset + sliceSize))
+            let reader = try MachOReader(data: sliceData)
+            XCTAssertEqual(reader.header.cpuSubtype, expectedSubtype)
+            let sigCmd = try XCTUnwrap(reader.codeSignatureCommand)
+            XCTAssertGreaterThan(sigCmd.datasize, 0)
+
+            let superBlobStart = Int(sigCmd.dataoff)
+            let superBlob = sliceData.subdata(in: superBlobStart..<(superBlobStart + Int(sigCmd.datasize)))
+            let cd = try codeDirectory(from: superBlob)
+            let identOffset = Int(UInt32(bigEndian: cd.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 20, as: UInt32.self) }))
+            XCTAssertEqual(
+                String(decoding: cd.subdata(in: identOffset..<(identOffset + expectedIdentifier.utf8.count)), as: UTF8.self),
+                expectedIdentifier
+            )
+        }
+    }
+
+    func testSignFatBinary32And64BitSignsAllSlicesAndReSignsCleanly() throws {
+        let arm64Slice = createMockBinary(cpuSubtype: 0)
+        let arm64eSlice = createMockBinary(cpuSubtype: 0x80000002)
+        let signer = GhostSigner()
+        let entitlements: [String: Any] = [
+            "get-task-allow": true,
+            "application-identifier": "ABCDE12345.com.ghostcode.fat"
+        ]
+
+        for magic in [GhostCodeConstants.MachO.FAT_MAGIC, GhostCodeConstants.MachO.FAT_MAGIC_64] {
+            var fatData = createFatBinary(
+                slices: [
+                    (cpuType: 0x0100000c, cpuSubtype: 0, align: 14, data: arm64Slice),
+                    (cpuType: 0x0100000c, cpuSubtype: 0x80000002, align: 14, data: arm64eSlice)
+                ],
+                magic: magic
+            )
+
+            try signer.sign(
+                binaryData: &fatData,
+                identifier: "com.ghostcode.fat",
+                entitlements: entitlements,
+                rawCertificate: SigningFixtures.leafCertificate,
+                teamID: SigningFixtures.teamID,
+                contentSigner: { _ in Data(repeating: 0xAB, count: 256) }
+            )
+
+            try verifySignedFatContainer(
+                fatData,
+                expectedMagic: magic,
+                expectedSubtypes: [0, 0x80000002],
+                expectedAlign: 14,
+                expectedIdentifier: "com.ghostcode.fat"
+            )
+
+            // Re-signing the already-signed fat binary should replace slice signatures cleanly.
+            try signer.sign(
+                binaryData: &fatData,
+                identifier: "com.ghostcode.fat2",
+                entitlements: entitlements,
+                rawCertificate: SigningFixtures.leafCertificate,
+                teamID: SigningFixtures.teamID,
+                contentSigner: { _ in Data(repeating: 0xCD, count: 256) }
+            )
+
+            try verifySignedFatContainer(
+                fatData,
+                expectedMagic: magic,
+                expectedSubtypes: [0, 0x80000002],
+                expectedAlign: 14,
+                expectedIdentifier: "com.ghostcode.fat2"
+            )
+        }
     }
 }
 
