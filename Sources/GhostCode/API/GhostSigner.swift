@@ -252,13 +252,13 @@ public final class GhostSigner: @unchecked Sendable {
             let sliceMagic = sliceData.withUnsafeBytes { raw in
                 UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
             }
-            if sliceMagic == MachOConstants.MH_MAGIC {
+            if sliceMagic == GhostCodeConstants.MachO.MH_MAGIC {
                 if firstUnsupported32Magic == nil {
                     firstUnsupported32Magic = sliceMagic
                 }
                 continue
             }
-            guard sliceMagic == MachOConstants.MH_MAGIC_64 else {
+            guard sliceMagic == GhostCodeConstants.MachO.MH_MAGIC_64 else {
                 throw MachOReader.Error.invalidMagic(sliceMagic)
             }
             try signThinMachO(
@@ -271,7 +271,7 @@ public final class GhostSigner: @unchecked Sendable {
         }
 
         guard !signedSlices.isEmpty else {
-            throw MachOReader.Error.invalidMagic(firstUnsupported32Magic ?? MachOConstants.MH_MAGIC)
+            throw MachOReader.Error.invalidMagic(firstUnsupported32Magic ?? GhostCodeConstants.MachO.MH_MAGIC)
         }
 
         let rebuiltHeaderEnd = 8 + signedSlices.count * entrySize
