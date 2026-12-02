@@ -587,7 +587,7 @@ final class GhostSignerTests: XCTestCase {
         let teamOffset = Int(be32(48))
         XCTAssertGreaterThan(teamOffset, 0, "distribution profile must yield a teamOffset")
         XCTAssertEqual(String(decoding: cd.subdata(in: teamOffset..<(teamOffset + 11)), as: UTF8.self), "PROFILETEAM")
-        XCTAssertEqual(be32(12), GhostCodeConstants.CodeSigning.CS_ENTITLEMENTS_VALIDATED, "profile with get-task-allow false must not set the adhoc or task-allow bits")
+        XCTAssertEqual(be32(12), 0, "CMS-signed profile must not set linker-signed, adhoc, or task-allow flags")
     }
 
     private func createFatBinary(
