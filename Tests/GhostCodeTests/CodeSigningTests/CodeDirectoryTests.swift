@@ -227,8 +227,8 @@ final class CodeDirectoryTests: XCTestCase {
             GhostCodeConstants.CodeSigning.CS_EXECSEG_MAIN_BINARY | GhostCodeConstants.CodeSigning.CS_EXECSEG_ALLOW_UNSIGNED
         )
         XCTAssertEqual(
-            bigEndian32(cd, at: 12) & GhostCodeConstants.CodeSigning.CS_GET_TASK_ALLOW,
-            GhostCodeConstants.CodeSigning.CS_GET_TASK_ALLOW
+            bigEndian32(cd, at: 12),
+            GhostCodeConstants.CodeSigning.CS_ADHOC
         )
     }
 
@@ -238,14 +238,11 @@ final class CodeDirectoryTests: XCTestCase {
         let adHocWithEntitlements = buildCD(xml: Data("<plist></plist>".utf8))
         XCTAssertEqual(
             bigEndian32(adHocWithEntitlements, at: 12),
-            GhostCodeConstants.CodeSigning.CS_ENTITLEMENTS_VALIDATED | GhostCodeConstants.CodeSigning.CS_ADHOC
+            GhostCodeConstants.CodeSigning.CS_ADHOC
         )
 
         let realSignatureWithTaskAllow = buildCD(xml: Data("<plist></plist>".utf8), getTaskAllow: true, isAdHoc: false)
-        XCTAssertEqual(
-            bigEndian32(realSignatureWithTaskAllow, at: 12),
-            GhostCodeConstants.CodeSigning.CS_ENTITLEMENTS_VALIDATED | GhostCodeConstants.CodeSigning.CS_GET_TASK_ALLOW
-        )
+        XCTAssertEqual(bigEndian32(realSignatureWithTaskAllow, at: 12), 0)
     }
 
     func testDistributionProfileKeepsGetTaskAllowClear() {

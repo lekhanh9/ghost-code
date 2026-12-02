@@ -109,7 +109,8 @@ public enum GhostCodeConstants {
         // CodeDirectory `flags`
         public static let CS_ADHOC: UInt32 = 0x2
         public static let CS_GET_TASK_ALLOW: UInt32 = 0x4
-        public static let CS_ENTITLEMENTS_VALIDATED: UInt32 = 0x20000
+        public static let CS_ENTITLEMENTS_VALIDATED: UInt32 = 0x4000
+        public static let CS_LINKER_SIGNED: UInt32 = 0x20000
 
         // MARK: Requirement expression opcodes (libsecurity_codesigning/requirement.h)
 

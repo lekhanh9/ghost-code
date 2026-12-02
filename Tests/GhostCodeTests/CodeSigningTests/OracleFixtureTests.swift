@@ -116,21 +116,17 @@ final class OracleFixtureTests: XCTestCase {
         let ours = try buildOracleCD(hash: .sha1)
         let oracle = try fixture("CodeDirectory_SHA1.slot.new")
         XCTAssertEqual(ours.count, oracle.count, "a length change shifts every later slot")
-        XCTAssertEqual(maskFlags(ours), maskFlags(oracle))
+        XCTAssertEqual(ours, oracle)
 
-        // Document the divergence we masked: codesign-style flags vs zsign's zero.
         let ourFlags = ours.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self)) }
-        XCTAssertEqual(
-            ourFlags,
-            GhostCodeConstants.CodeSigning.CS_ENTITLEMENTS_VALIDATED | GhostCodeConstants.CodeSigning.CS_GET_TASK_ALLOW
-        )
+        XCTAssertEqual(ourFlags, 0)
     }
 
     func testSHA256CodeDirectoryMatchesZsignExceptFlags() throws {
         let ours = try buildOracleCD(hash: .sha256)
         let oracle = try fixture("CodeDirectory_SHA256.slot.new")
         XCTAssertEqual(ours.count, oracle.count)
-        XCTAssertEqual(maskFlags(ours), maskFlags(oracle))
+        XCTAssertEqual(ours, oracle)
     }
 
     // MARK: - CMS

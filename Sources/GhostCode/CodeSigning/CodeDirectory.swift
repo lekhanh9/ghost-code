@@ -175,16 +175,9 @@ public struct CodeDirectoryBuilder {
             specialSlots.removeAll()
         }
 
-        var flags: UInt32 = 0
-        if xmlEntitlementsBlob != nil || derEntitlementsBlob != nil {
-            flags |= CS.CS_ENTITLEMENTS_VALIDATED
-        }
-        if isAdHoc {
-            flags |= CS.CS_ADHOC
-        }
-        if getTaskAllow {
-            flags |= CS.CS_GET_TASK_ALLOW
-        }
+        // CMS-signed iOS binaries keep CodeDirectory flags at 0 (never CS_LINKER_SIGNED 0x20000);
+        // ad-hoc signatures set CS_ADHOC (0x2). Entitlements are reflected in execSegFlags.
+        let flags: UInt32 = isAdHoc ? CS.CS_ADHOC : 0
 
         var execSegFlags: UInt64 = 0
         if isExecutableImage {
