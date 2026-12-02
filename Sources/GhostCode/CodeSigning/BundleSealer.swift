@@ -379,9 +379,12 @@ public final class BundleSealer: Sendable {
     }
 
     private static func isMachOFile(at url: URL) -> Bool {
-        guard let fh = try? FileHandle(forReadingFrom: url),
-              let header = try? fh.read(upToCount: 4),
-              header.count == 4 else {
+        guard let fh = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { fh.closeFile() }
+        let header = fh.readData(ofLength: 4)
+        guard header.count == 4 else {
             return false
         }
         let magicLE = header.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self)) }
