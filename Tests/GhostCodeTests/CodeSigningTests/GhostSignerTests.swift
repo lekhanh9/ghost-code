@@ -745,5 +745,92 @@ final class GhostSignerTests: XCTestCase {
             )
         }
     }
-}
 
+    func testSignBundleSealsFrameworkBundleAndNestedCodeResources() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+        let appDir = tempDir.appendingPathComponent("TestAppFW_\(UUID().uuidString).app")
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: appDir) }
+
+        let infoPlist: [String: Any] = [
+            "CFBundleExecutable": "TestAppFW",
+            "CFBundleIdentifier": "com.ghostcode.testappfw",
+            "CFBundleVersion": "1.0"
+        ]
+        let infoData = try PropertyListSerialization.data(fromPropertyList: infoPlist, format: .xml, options: 0)
+        try infoData.write(to: appDir.appendingPathComponent("Info.plist"))
+        try createMockBinary().write(to: appDir.appendingPathComponent("TestAppFW"))
+
+        // Create a framework mirroring OpenSSL.framework (with stale _CodeSignature/CodeResources & PrivacyInfo.xcprivacy)
+        let fwDir = appDir.appendingPathComponent("Frameworks/OpenSSL.framework")
+        let fwSigDir = fwDir.appendingPathComponent("_CodeSignature")
+        try FileManager.default.createDirectory(at: fwSigDir, withIntermediateDirectories: true)
+        let fwInfo: [String: Any] = [
+            "CFBundleExecutable": "OpenSSL",
+            "CFBundleIdentifier": "com.github.krzyzanowskim.OpenSSL",
+            "CFBundlePackageType": "FMWK"
+        ]
+        let fwInfoData = try PropertyListSerialization.data(fromPropertyList: fwInfo, format: .xml, options: 0)
+        try fwInfoData.write(to: fwDir.appendingPathComponent("Info.plist"))
+        try Data("privacy".utf8).write(to: fwDir.appendingPathComponent("PrivacyInfo.xcprivacy"))
+        try Data("<plist>stale</plist>".utf8).write(to: fwSigDir.appendingPathComponent("CodeResources"))
+        try createMockBinary().write(to: fwDir.appendingPathComponent("OpenSSL"))
+
+        let signer = GhostSigner()
+        try signer.signBundle(
+            appURL: appDir,
+            rawCertificate: SigningFixtures.leafCertificate,
+            entitlements: ["get-task-allow": true],
+            teamID: SigningFixtures.teamID,
+            contentSigner: { _ in Data(repeating: 0xAB, count: 256) }
+        )
+
+        // 1. Framework's stale CodeResources was regenerated for its actual files
+        let fwCRData = try Data(contentsOf: fwSigDir.appendingPathComponent("CodeResources"))
+        let fwCRPlist = try XCTUnwrap(PropertyListSerialization.propertyList(from: fwCRData, options: [], format: nil) as? [String: Any])
+        let fwFiles2 = try XCTUnwrap(fwCRPlist["files2"] as? [String: Any])
+        XCTAssertNotNil(fwFiles2["PrivacyInfo.xcprivacy"])
+        XCTAssertNil(fwFiles2["Info.plist"])
+
+        // 2. Framework binary has CFBundleIdentifier as ident and non-zero Info.plist (-1) & CodeResources (-3) slots
+        let fwReader = try MachOReader(contentsOf: fwDir.appendingPathComponent("OpenSSL"))
+        let fwSigCmd = try XCTUnwrap(fwReader.codeSignatureCommand)
+        let fwData = try Data(contentsOf: fwDir.appendingPathComponent("OpenSSL"))
+        let fwSB = fwData.subdata(in: Int(fwSigCmd.dataoff)..<Int(fwSigCmd.dataoff + fwSigCmd.datasize))
+        let cdOffset = Int(fwSB.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self)) })
+        let cdLen = Int(fwSB.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: cdOffset + 4, as: UInt32.self)) })
+        let cdBlob = fwSB.subdata(in: cdOffset..<(cdOffset + cdLen))
+        let identOff = Int(cdBlob.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 20, as: UInt32.self)) })
+        let nSpecial = Int(cdBlob.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 24, as: UInt32.self)) })
+        let hashOffset = Int(cdBlob.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self)) })
+        let hashSize = Int(cdBlob[36])
+        let ident = String(decoding: cdBlob.subdata(in: identOff..<cdBlob.count).prefix(while: { $0 != 0 }), as: UTF8.self)
+        XCTAssertEqual(ident, "com.github.krzyzanowskim.OpenSSL")
+        XCTAssertGreaterThanOrEqual(nSpecial, 3)
+        let slotMinus1 = cdBlob.subdata(in: (hashOffset - 1 * hashSize)..<hashOffset)
+        let slotMinus3 = cdBlob.subdata(in: (hashOffset - 3 * hashSize)..<(hashOffset - 2 * hashSize))
+        XCTAssertEqual(slotMinus1, CryptoHelpers.sha256(fwInfoData))
+        XCTAssertEqual(slotMinus3, CryptoHelpers.sha256(fwCRData))
+
+        // 3. Parent app CodeResources seals Frameworks/OpenSSL.framework via nested cdhash + requirement
+        let appCRData = try Data(contentsOf: appDir.appendingPathComponent("_CodeSignature/CodeResources"))
+        let appCRPlist = try XCTUnwrap(PropertyListSerialization.propertyList(from: appCRData, options: [], format: nil) as? [String: Any])
+        let appFiles2 = try XCTUnwrap(appCRPlist["files2"] as? [String: Any])
+        let appRules2 = try XCTUnwrap(appCRPlist["rules2"] as? [String: Any])
+        XCTAssertNotNil(appRules2["^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/"])
+        let nestedEntry = try XCTUnwrap(appFiles2["Frameworks/OpenSSL.framework"] as? [String: Any])
+        let expectedCDHash = Data(CryptoHelpers.sha256(cdBlob).prefix(20))
+        XCTAssertEqual(nestedEntry["cdhash"] as? Data, expectedCDHash)
+        let reqStr = try XCTUnwrap(nestedEntry["requirement"] as? String)
+        XCTAssertTrue(reqStr.contains("identifier \"com.github.krzyzanowskim.OpenSSL\""))
+        XCTAssertNil(appFiles2["Frameworks/OpenSSL.framework/PrivacyInfo.xcprivacy"])
+    }
+
+    func testWWDRG3EmbeddedChainParses() throws {
+        let der = try XCTUnwrap(AppleCertificateChain.wwdrG3DER)
+        let cert = try X509Certificate(der: der)
+        XCTAssertTrue(cert.subjectCommonName?.contains("Apple Worldwide Developer Relations") == true)
+        XCTAssertEqual(CryptoHelpers.sha256(der).map { String(format: "%02x", $0) }.joined(),
+                       "dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f")
+    }
+}

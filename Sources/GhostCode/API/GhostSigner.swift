@@ -384,7 +384,7 @@ public final class GhostSigner: @unchecked Sendable {
 
             let request = PKCS7SignatureRequest(
                 content: primaryCD,
-                certificates: [leafCertificateDER] + context.certificateChain,
+                certificates: [leafCertificateDER] + AppleCertificateChain.resolvedChain(for: leaf, explicitChain: context.certificateChain),
                 cdHashes: cdHashes,
                 sha256CDHash: sha256CDHash,
                 signatureAlgorithmOID: leaf.signatureAlgorithmOID,
@@ -588,57 +588,26 @@ public final class GhostSigner: @unchecked Sendable {
             ?? (profile?["TeamIdentifier"] as? [String])?.first
             ?? bundleEntitlements["com.apple.developer.team-identifier"] as? String
 
-        // 4. Sign nested frameworks bottom-up
-        let frameworksURL = appURL.appendingPathComponent("Frameworks")
-        if fileManager.fileExists(atPath: frameworksURL.path) {
-            let frameworkItems = try? fileManager.contentsOfDirectory(at: frameworksURL, includingPropertiesForKeys: nil)
-            for item in frameworkItems ?? [] {
-                if item.pathExtension == "framework" {
-                    let frameworkExeName = item.deletingPathExtension().lastPathComponent
-                    let frameworkExeURL = item.appendingPathComponent(frameworkExeName)
-                    if fileManager.fileExists(atPath: frameworkExeURL.path) {
-                        try sign(
-                            binaryURL: frameworkExeURL,
-                            identifier: frameworkExeName,
-                            entitlements: nil,
-                            cert: cert,
-                            key: key,
-                            rawCertificate: rawCertificate,
-                            rawPrivateKey: rawPrivateKey,
-                            teamID: effectiveTeamID,
-                            subjectCommonName: subjectCommonName,
-                            certificateChain: certificateChain,
-                            contentSigner: contentSigner,
-                            isAdHoc: isAdHoc,
-                            codeDirectoryMode: codeDirectoryMode
-                        )
-                    }
-                } else if item.pathExtension == "dylib" {
-                    let dylibName = item.deletingPathExtension().lastPathComponent
-                    try sign(
-                        binaryURL: item,
-                        identifier: dylibName,
-                        entitlements: nil,
-                        cert: cert,
-                        key: key,
-                        rawCertificate: rawCertificate,
-                        rawPrivateKey: rawPrivateKey,
-                        teamID: effectiveTeamID,
-                        subjectCommonName: subjectCommonName,
-                        certificateChain: certificateChain,
-                        contentSigner: contentSigner,
-                        isAdHoc: isAdHoc,
-                        codeDirectoryMode: codeDirectoryMode
-                    )
-                }
-            }
-        }
+        // 4. Sign nested frameworks & dylibs bottom-up (sealing each .framework as a complete bundle)
+        try signFrameworksDirectory(
+            appURL.appendingPathComponent("Frameworks"),
+            cert: cert,
+            key: key,
+            rawCertificate: rawCertificate,
+            rawPrivateKey: rawPrivateKey,
+            teamID: effectiveTeamID,
+            subjectCommonName: subjectCommonName,
+            certificateChain: certificateChain,
+            contentSigner: contentSigner,
+            isAdHoc: isAdHoc,
+            codeDirectoryMode: codeDirectoryMode
+        )
 
         // 5. Sign nested plugins
         let plugInsURL = appURL.appendingPathComponent("PlugIns")
         if fileManager.fileExists(atPath: plugInsURL.path) {
             let pluginItems = try? fileManager.contentsOfDirectory(at: plugInsURL, includingPropertiesForKeys: nil)
-            for item in pluginItems ?? [] where item.pathExtension == "appex" {
+            for item in pluginItems ?? [] where item.pathExtension.lowercased() == "appex" {
                 try signBundle(
                     appURL: item,
                     cert: cert,
@@ -655,8 +624,13 @@ public final class GhostSigner: @unchecked Sendable {
             }
         }
 
-        // 6. Generate CodeResources via BundleSealer (pass executableName to exclude it)
-        let codeResourcesData = try BundleSealer.generateCodeResources(for: appURL, executableName: exeName)
+        // 6. Generate CodeResources via BundleSealer (sealing nested bundles via cdhash + requirement)
+        let codeResourcesData = try BundleSealer.generateCodeResources(
+            for: appURL,
+            executableName: exeName,
+            writeToBundle: true,
+            sealNestedBundles: true
+        )
 
         // 7. Sign main executable
         var exeData = try Data(contentsOf: executableURL)
@@ -678,6 +652,127 @@ public final class GhostSigner: @unchecked Sendable {
             codeDirectoryMode: codeDirectoryMode
         )
         try exeData.write(to: executableURL)
+    }
+
+    /// Signs `.framework` bundles and standalone `.dylib` libraries inside a `Frameworks/` directory.
+    private func signFrameworksDirectory(
+        _ frameworksURL: URL,
+        cert: SecCertificate?,
+        key: SecKey?,
+        rawCertificate: Data?,
+        rawPrivateKey: Data?,
+        teamID: String?,
+        subjectCommonName: String?,
+        certificateChain: [Data],
+        contentSigner: PKCS7ContentSigner?,
+        isAdHoc: Bool?,
+        codeDirectoryMode: CodeDirectoryMode
+    ) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: frameworksURL.path),
+              let items = try? fm.contentsOfDirectory(
+                  at: frameworksURL,
+                  includingPropertiesForKeys: nil,
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return
+        }
+
+        for item in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let ext = item.pathExtension.lowercased()
+            if ext == "framework" {
+                let defaultName = item.deletingPathExtension().lastPathComponent
+                let currentVerURL = item.appendingPathComponent("Versions/Current")
+                let bundleRoot = fm.fileExists(atPath: currentVerURL.path)
+                    ? currentVerURL.resolvingSymlinksInPath()
+                    : item
+
+                try signFrameworksDirectory(
+                    bundleRoot.appendingPathComponent("Frameworks"),
+                    cert: cert,
+                    key: key,
+                    rawCertificate: rawCertificate,
+                    rawPrivateKey: rawPrivateKey,
+                    teamID: teamID,
+                    subjectCommonName: subjectCommonName,
+                    certificateChain: certificateChain,
+                    contentSigner: contentSigner,
+                    isAdHoc: isAdHoc,
+                    codeDirectoryMode: codeDirectoryMode
+                )
+
+                var fwBundleID = defaultName
+                var fwExecName = defaultName
+                var fwInfoPlistData: Data? = nil
+
+                for plistCandidate in [
+                    bundleRoot.appendingPathComponent("Info.plist"),
+                    bundleRoot.appendingPathComponent("Resources/Info.plist")
+                ] {
+                    if let data = try? Data(contentsOf: plistCandidate) {
+                        fwInfoPlistData = data
+                        if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+                            if let id = plist["CFBundleIdentifier"] as? String, !id.isEmpty {
+                                fwBundleID = id
+                            }
+                            if let exe = plist["CFBundleExecutable"] as? String, !exe.isEmpty {
+                                fwExecName = exe
+                            }
+                        }
+                        break
+                    }
+                }
+
+                let fwExecURL = bundleRoot.appendingPathComponent(fwExecName)
+                guard fm.fileExists(atPath: fwExecURL.path) else {
+                    continue
+                }
+
+                let fwCodeResources = try BundleSealer.generateCodeResources(
+                    for: bundleRoot,
+                    executableName: fwExecName,
+                    writeToBundle: true,
+                    sealNestedBundles: true
+                )
+
+                var fwData = try Data(contentsOf: fwExecURL)
+                try sign(
+                    binaryData: &fwData,
+                    identifier: fwBundleID,
+                    entitlements: nil,
+                    cert: cert,
+                    key: key,
+                    rawCertificate: rawCertificate,
+                    rawPrivateKey: rawPrivateKey,
+                    infoPlistData: fwInfoPlistData,
+                    resourceDirData: fwCodeResources,
+                    teamID: teamID,
+                    subjectCommonName: subjectCommonName,
+                    certificateChain: certificateChain,
+                    contentSigner: contentSigner,
+                    isAdHoc: isAdHoc,
+                    codeDirectoryMode: codeDirectoryMode
+                )
+                try fwData.write(to: fwExecURL)
+            } else if ext == "dylib" {
+                let dylibName = item.deletingPathExtension().lastPathComponent
+                try sign(
+                    binaryURL: item,
+                    identifier: dylibName,
+                    entitlements: nil,
+                    cert: cert,
+                    key: key,
+                    rawCertificate: rawCertificate,
+                    rawPrivateKey: rawPrivateKey,
+                    teamID: teamID,
+                    subjectCommonName: subjectCommonName,
+                    certificateChain: certificateChain,
+                    contentSigner: contentSigner,
+                    isAdHoc: isAdHoc,
+                    codeDirectoryMode: codeDirectoryMode
+                )
+            }
+        }
     }
 
     /// Parses the XML plist embedded inside a CMS-wrapped provisioning profile.
