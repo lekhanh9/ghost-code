@@ -15,4 +15,4 @@ jobs:
         run: swift build
       - name: Test
         run: |
-          swift test --filter 'CMSSignerTests|CodeDirectoryTests|DEREncoderTests|GhostCodeTests\.GhostCodeTests|MachOReaderTests|MachOWriterTests|OracleFixtureTests|testSignFatBinary|testSignBinary|testSignInPlace|testSignedBinary|testSignBundleEndToEnd|testSignBundleWritesTeam'
+          swift test --filter 'BundleSealerTests|BundleSealerAdversarialTests|BundleSealerEmpiricalTests|CMSSignerTests|CodeDirectoryTests|DEREncoderTests|GhostCodeTests\.GhostCodeTests|GhostSignerTests|MachOReaderTests|MachOWriterTests|OracleFixtureTests'

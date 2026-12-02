@@ -148,8 +148,6 @@ public final class BundleSealer: Sendable {
     private func buildData() throws -> Data {
         let fileManager = FileManager.default
         let canonicalBundleURL = bundleURL.resolvingSymlinksInPath()
-        let bundlePath = canonicalBundleURL.path
-        let bundlePathPrefix = bundlePath.hasSuffix("/") ? bundlePath : bundlePath + "/"
 
         // Determine executable name from Info.plist if not explicitly provided
         var execName = executableName
@@ -167,11 +165,7 @@ public final class BundleSealer: Sendable {
             throw BundleSealerError.enumerationFailed(bundleURL.path)
         }
 
-        guard let enumerator = fileManager.enumerator(
-            at: canonicalBundleURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey],
-            options: []
-        ) else {
+        guard let enumerator = fileManager.enumerator(atPath: canonicalBundleURL.path) else {
             throw BundleSealerError.enumerationFailed(bundleURL.path)
         }
 
@@ -182,25 +176,24 @@ public final class BundleSealer: Sendable {
 
         var candidateFiles: [CandidateFile] = []
 
-        for case let fileURL as URL in enumerator {
-            let standardized = fileURL.path
-            guard standardized.hasPrefix(bundlePathPrefix) else { continue }
-            let relativePath = String(standardized.dropFirst(bundlePathPrefix.count))
+        while let rawRelativePath = enumerator.nextObject() as? String {
+            var relativePath = rawRelativePath
+            while relativePath.hasPrefix("/") {
+                relativePath.removeFirst()
+            }
+            guard !relativePath.isEmpty else { continue }
 
             // Ignore the current bundle's own _CodeSignature directory and its contents
             if relativePath == "_CodeSignature" || relativePath.hasPrefix("_CodeSignature/") {
+                enumerator.skipDescendants()
                 continue
             }
+
+            let fileURL = canonicalBundleURL.appendingPathComponent(relativePath)
 
             // Exclude directories (both direct directories and symlinks pointing to directories)
             var isDir: ObjCBool = false
             if fileManager.fileExists(atPath: fileURL.path, isDirectory: &isDir), isDir.boolValue {
-                continue
-            }
-
-            let canonicalFileURL = fileURL.resolvingSymlinksInPath()
-            var isCanonicalDir: ObjCBool = false
-            if fileManager.fileExists(atPath: canonicalFileURL.path, isDirectory: &isCanonicalDir), isCanonicalDir.boolValue {
                 continue
             }
 
