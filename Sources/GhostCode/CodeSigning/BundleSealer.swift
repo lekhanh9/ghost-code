@@ -288,38 +288,102 @@ public final class BundleSealer: Sendable {
             files2[nested.relativePath] = entry
         }
 
+        struct EvaluatedCandidate {
+            let relativePath: String
+            let url: URL
+            let eval1: RuleEvaluation
+            let eval2: RuleEvaluation
+        }
+
+        var evaluatedCandidates: [EvaluatedCandidate] = []
+        evaluatedCandidates.reserveCapacity(candidateFiles.count)
         for candidate in candidateFiles {
-            let fileData: Data
-            do {
-                fileData = try Data(contentsOf: candidate.url)
-            } catch {
-                throw BundleSealerError.unreadableFile(candidate.url.path)
-            }
-
-            let sha1 = CryptoHelpers.sha1(fileData)
-            let sha256 = CryptoHelpers.sha256(fileData)
-
             let eval1 = Self.evaluate(path: candidate.relativePath, against: compiledRules)
-            if !eval1.omit {
-                if eval1.optional {
-                    files[candidate.relativePath] = [
+            let eval2 = Self.evaluate(path: candidate.relativePath, against: compiledRules2)
+            if eval1.omit && eval2.omit {
+                continue
+            }
+            evaluatedCandidates.append(EvaluatedCandidate(
+                relativePath: candidate.relativePath,
+                url: candidate.url,
+                eval1: eval1,
+                eval2: eval2
+            ))
+        }
+
+        struct HashedCandidate {
+            let candidate: EvaluatedCandidate
+            let sha1: Data?
+            let sha256: Data?
+        }
+
+        final class HashStorage: @unchecked Sendable {
+            let lock = NSLock()
+            var results: [HashedCandidate?]
+            var firstError: Error?
+
+            init(count: Int) {
+                self.results = [HashedCandidate?](repeating: nil, count: count)
+            }
+        }
+
+        let storage = HashStorage(count: evaluatedCandidates.count)
+
+        let hashWork: @Sendable (Int) -> Void = { index in
+            let failed = storage.lock.withLock { storage.firstError != nil }
+            if failed { return }
+            let item = evaluatedCandidates[index]
+            do {
+                let fileData = try Data(contentsOf: item.url, options: .mappedIfSafe)
+                let sha1: Data? = item.eval1.omit ? nil : fileData.withUnsafeBytes { CryptoHelpers.sha1($0) }
+                let sha256: Data? = item.eval2.omit ? nil : fileData.withUnsafeBytes { CryptoHelpers.sha256($0) }
+                let hashed = HashedCandidate(candidate: item, sha1: sha1, sha256: sha256)
+                storage.lock.withLock {
+                    storage.results[index] = hashed
+                }
+            } catch {
+                storage.lock.withLock {
+                    if storage.firstError == nil {
+                        storage.firstError = BundleSealerError.unreadableFile(item.url.path)
+                    }
+                }
+            }
+        }
+
+        if evaluatedCandidates.count >= 16 {
+            DispatchQueue.concurrentPerform(iterations: evaluatedCandidates.count, execute: hashWork)
+        } else {
+            for i in 0..<evaluatedCandidates.count {
+                hashWork(i)
+            }
+        }
+
+        if let error = storage.firstError {
+            throw error
+        }
+
+        for result in storage.results {
+            guard let result else { continue }
+            let item = result.candidate
+            if let sha1 = result.sha1 {
+                if item.eval1.optional {
+                    files[item.relativePath] = [
                         "hash": sha1,
                         "optional": true
                     ]
                 } else {
-                    files[candidate.relativePath] = sha1
+                    files[item.relativePath] = sha1
                 }
             }
 
-            let eval2 = Self.evaluate(path: candidate.relativePath, against: compiledRules2)
-            if !eval2.omit {
+            if let sha256 = result.sha256 {
                 var entry: [String: Any] = [
                     "hash2": sha256
                 ]
-                if eval2.optional {
+                if item.eval2.optional {
                     entry["optional"] = true
                 }
-                files2[candidate.relativePath] = entry
+                files2[item.relativePath] = entry
             }
         }
 
@@ -396,7 +460,7 @@ public final class BundleSealer: Sendable {
     }
 
     private static func inspectNestedMachO(at url: URL) -> NestedCodeSignatureInfo? {
-        guard let fileData = try? Data(contentsOf: url), fileData.count >= 8 else { return nil }
+        guard let fileData = try? Data(contentsOf: url, options: .mappedIfSafe), fileData.count >= 8 else { return nil }
         let beMagic = fileData.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self)) }
 
         let thinData: Data

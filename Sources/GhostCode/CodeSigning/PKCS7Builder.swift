@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Signs the DER-encoded authenticated attributes of a CMS signer info and returns the signature
 /// octets. `SecKey.createSignature` on-device and a fixed value in tests both satisfy it, which is
@@ -150,11 +155,25 @@ public enum PKCS7Builder {
 
     /// RFC 5280 UTCTime, which is what both `codesign` and OpenSSL's CMS emit for these dates.
     static func utcTimeValue(_ date: Date) -> Data {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyMMddHHmmss'Z'"
-        return Data(formatter.string(from: date).utf8)
+        var timestamp = time_t(date.timeIntervalSince1970)
+        var utc = tm()
+        gmtime_r(&timestamp, &utc)
+        let year = (Int(utc.tm_year) + 1900) % 100
+        let month = Int(utc.tm_mon) + 1
+        let day = Int(utc.tm_mday)
+        let hour = Int(utc.tm_hour)
+        let minute = Int(utc.tm_min)
+        let second = Int(utc.tm_sec)
+        let bytes: [UInt8] = [
+            UInt8(48 + year / 10), UInt8(48 + year % 10),
+            UInt8(48 + month / 10), UInt8(48 + month % 10),
+            UInt8(48 + day / 10), UInt8(48 + day % 10),
+            UInt8(48 + hour / 10), UInt8(48 + hour % 10),
+            UInt8(48 + minute / 10), UInt8(48 + minute % 10),
+            UInt8(48 + second / 10), UInt8(48 + second % 10),
+            0x5A // 'Z'
+        ]
+        return Data(bytes)
     }
 
     private static func signatureAlgorithmIdentifier(_ request: PKCS7SignatureRequest) -> Data {

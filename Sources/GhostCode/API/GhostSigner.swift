@@ -42,7 +42,7 @@ public final class GhostSigner: @unchecked Sendable {
     ) throws {
         var binaryData: Data
         do {
-            binaryData = try Data(contentsOf: binaryURL)
+            binaryData = try Data(contentsOf: binaryURL, options: .mappedIfSafe)
         } catch {
             throw MachOWriterError.fileWriteError("Failed to read binary at \(binaryURL.path): \(error.localizedDescription)")
         }
@@ -65,7 +65,7 @@ public final class GhostSigner: @unchecked Sendable {
 
         let destinationURL = outputURL ?? binaryURL
         do {
-            try binaryData.write(to: destinationURL)
+            try binaryData.write(to: destinationURL, options: .atomic)
         } catch {
             throw MachOWriterError.fileWriteError("Failed to write signed binary to \(destinationURL.path): \(error.localizedDescription)")
         }
@@ -330,8 +330,9 @@ public final class GhostSigner: @unchecked Sendable {
         let reader = try MachOReader(data: binaryData)
         let execSegLimit = reader.textSegmentVMSize ?? 0
         let isExecutableImage = reader.isExecutableImage
+        let dirtyPrefixBytes = MemoryLayout<MachHeader64>.size + Int(reader.header.sizeofcmds) + 16
 
-        let buildCodeDirectory = { (data: Data, hash: CodeDirectoryHash) in
+        let buildCodeDirectory = { (data: Data, hash: CodeDirectoryHash, reusedCD: Data?, dirtyBytes: Int?) in
             CodeDirectoryBuilder.build(
                 binaryData: data,
                 codeLimit: codeLimit,
@@ -346,7 +347,9 @@ public final class GhostSigner: @unchecked Sendable {
                 isExecutableImage: isExecutableImage,
                 getTaskAllow: context.getTaskAllow,
                 isAdHoc: context.effectiveIsAdHoc,
-                hash: hash
+                hash: hash,
+                reusedCodeDirectory: reusedCD,
+                dirtyPrefixBytes: dirtyBytes
             )
         }
 
@@ -354,9 +357,11 @@ public final class GhostSigner: @unchecked Sendable {
         // is slot 0 itself and no alternate is emitted.
         let primaryHash: CodeDirectoryHash = context.codeDirectoryMode == .dualHash ? .sha1 : .sha256
 
-        let buildCodeDirectories = { (data: Data) -> (primary: Data, alternate: Data?) in
-            let primary = buildCodeDirectory(data, primaryHash)
-            let alternate = context.codeDirectoryMode == .dualHash ? buildCodeDirectory(data, .sha256) : nil
+        let buildCodeDirectories = { (data: Data, reusedPrimary: Data?, reusedAlternate: Data?, dirtyBytes: Int?) -> (primary: Data, alternate: Data?) in
+            let primary = buildCodeDirectory(data, primaryHash, reusedPrimary, dirtyBytes)
+            let alternate = context.codeDirectoryMode == .dualHash
+                ? buildCodeDirectory(data, .sha256, reusedAlternate, dirtyBytes)
+                : nil
             return (primary, alternate)
         }
 
@@ -396,7 +401,7 @@ public final class GhostSigner: @unchecked Sendable {
 
         // PASS 1: Build initial SuperBlob to establish exact length and offsets. The CMS always
         // covers the slot 0 directory.
-        let (initialCD, initialAlternateCD) = buildCodeDirectories(binaryData)
+        let (initialCD, initialAlternateCD) = buildCodeDirectories(binaryData, nil, nil, nil)
         let initialSuperBlob = SuperBlobBuilder.build(
             codeDirectory: initialCD,
             requirementsBlob: context.requirementsBlob,
@@ -411,9 +416,8 @@ public final class GhostSigner: @unchecked Sendable {
         // and appends initialSuperBlob at codeLimit.
         try MachOWriter.injectCodeSignature(into: &binaryData, signatureData: initialSuperBlob)
 
-        // PASS 2: Re-calculate CodeDirectory page hashes from modified binaryData
-        // (Page 0 hash now matches the post-injection headers and load commands)
-        let (finalCD, finalAlternateCD) = buildCodeDirectories(binaryData)
+        // PASS 2: Re-calculate only header pages touched by Mach-O injection; reuse remaining page digests.
+        let (finalCD, finalAlternateCD) = buildCodeDirectories(binaryData, initialCD, initialAlternateCD, dirtyPrefixBytes)
         let finalSuperBlob = SuperBlobBuilder.build(
             codeDirectory: finalCD,
             requirementsBlob: context.requirementsBlob,
@@ -588,9 +592,10 @@ public final class GhostSigner: @unchecked Sendable {
             ?? (profile?["TeamIdentifier"] as? [String])?.first
             ?? bundleEntitlements["com.apple.developer.team-identifier"] as? String
 
-        // 4. Sign nested frameworks & dylibs bottom-up (sealing each .framework as a complete bundle)
-        try signFrameworksDirectory(
-            appURL.appendingPathComponent("Frameworks"),
+        // 4. Sign ALL embedded frameworks, dylibs, and standalone Mach-Os bottom-up anywhere in the bundle
+        try signEmbeddedBinaries(
+            in: appURL,
+            excludingMainExecutable: executableURL,
             cert: cert,
             key: key,
             rawCertificate: rawCertificate,
@@ -603,7 +608,7 @@ public final class GhostSigner: @unchecked Sendable {
             codeDirectoryMode: codeDirectoryMode
         )
 
-        // 5. Sign nested plugins
+        // 5. Sign nested plugins / app extensions
         let plugInsURL = appURL.appendingPathComponent("PlugIns")
         if fileManager.fileExists(atPath: plugInsURL.path) {
             let pluginItems = try? fileManager.contentsOfDirectory(at: plugInsURL, includingPropertiesForKeys: nil)
@@ -633,7 +638,7 @@ public final class GhostSigner: @unchecked Sendable {
         )
 
         // 7. Sign main executable
-        var exeData = try Data(contentsOf: executableURL)
+        var exeData = try Data(contentsOf: executableURL, options: .mappedIfSafe)
         try sign(
             binaryData: &exeData,
             identifier: bundleID,
@@ -651,12 +656,27 @@ public final class GhostSigner: @unchecked Sendable {
             isAdHoc: isAdHoc,
             codeDirectoryMode: codeDirectoryMode
         )
-        try exeData.write(to: executableURL)
+        try exeData.write(to: executableURL, options: .atomic)
     }
 
-    /// Signs `.framework` bundles and standalone `.dylib` libraries inside a `Frameworks/` directory.
-    private func signFrameworksDirectory(
-        _ frameworksURL: URL,
+    private static func isMachOFile(at url: URL) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { fh.closeFile() }
+        let header = fh.readData(ofLength: 4)
+        guard header.count == 4 else { return false }
+        let le = header.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self)) }
+        let be = header.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self)) }
+        return le == GhostCodeConstants.MachO.MH_MAGIC_64
+            || le == GhostCodeConstants.MachO.MH_MAGIC
+            || be == GhostCodeConstants.MachO.FAT_MAGIC
+            || be == GhostCodeConstants.MachO.FAT_MAGIC_64
+    }
+
+    /// Recursively collects and signs all `.framework` bundles, `.dylib` libraries, and standalone
+    /// Mach-O binaries anywhere inside `bundleURL` (bottom-up by depth, skipping nested `.app`/`.appex`).
+    private func signEmbeddedBinaries(
+        in bundleURL: URL,
+        excludingMainExecutable mainExecURL: URL,
         cert: SecCertificate?,
         key: SecKey?,
         rawCertificate: Data?,
@@ -669,73 +689,120 @@ public final class GhostSigner: @unchecked Sendable {
         codeDirectoryMode: CodeDirectoryMode
     ) throws {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: frameworksURL.path),
-              let items = try? fm.contentsOfDirectory(
-                  at: frameworksURL,
-                  includingPropertiesForKeys: nil,
-                  options: [.skipsHiddenFiles]
-              ) else {
-            return
+        let canonicalBundleURL = bundleURL.resolvingSymlinksInPath()
+        let mainExecPath = mainExecURL.resolvingSymlinksInPath().path
+
+        enum EmbeddedKind {
+            case framework(URL, bundleRoot: URL, execURL: URL, bundleID: String, execName: String, infoPlistData: Data?)
+            case binary(URL)
+
+            var path: String {
+                switch self {
+                case .framework(let u, _, _, _, _, _): return u.path
+                case .binary(let u): return u.path
+                }
+            }
+            var depth: Int {
+                switch self {
+                case .framework(let u, _, _, _, _, _): return u.pathComponents.count
+                case .binary(let u): return u.pathComponents.count
+                }
+            }
         }
 
-        for item in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let ext = item.pathExtension.lowercased()
-            if ext == "framework" {
-                let defaultName = item.deletingPathExtension().lastPathComponent
-                let currentVerURL = item.appendingPathComponent("Versions/Current")
-                let bundleRoot = fm.fileExists(atPath: currentVerURL.path)
-                    ? currentVerURL.resolvingSymlinksInPath()
-                    : item
+        var items: [EmbeddedKind] = []
+        var frameworkExecPaths = Set<String>([mainExecPath])
 
-                try signFrameworksDirectory(
-                    bundleRoot.appendingPathComponent("Frameworks"),
-                    cert: cert,
-                    key: key,
-                    rawCertificate: rawCertificate,
-                    rawPrivateKey: rawPrivateKey,
-                    teamID: teamID,
-                    subjectCommonName: subjectCommonName,
-                    certificateChain: certificateChain,
-                    contentSigner: contentSigner,
-                    isAdHoc: isAdHoc,
-                    codeDirectoryMode: codeDirectoryMode
-                )
+        if let enumerator = fm.enumerator(
+            at: canonicalBundleURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) {
+            for case let url as URL in enumerator {
+                let name = url.lastPathComponent
+                if name == "_CodeSignature" || name.hasPrefix(".") {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if rv?.isSymbolicLink == true {
+                    continue
+                }
+                let isDir = rv?.isDirectory == true
+                let ext = url.pathExtension.lowercased()
 
-                var fwBundleID = defaultName
-                var fwExecName = defaultName
-                var fwInfoPlistData: Data? = nil
+                if isDir {
+                    if ext == "app" || ext == "appex" {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    if ext == "framework" {
+                        let defaultName = url.deletingPathExtension().lastPathComponent
+                        let currentVerURL = url.appendingPathComponent("Versions/Current")
+                        let bundleRoot = fm.fileExists(atPath: currentVerURL.path)
+                            ? currentVerURL.resolvingSymlinksInPath()
+                            : url
 
-                for plistCandidate in [
-                    bundleRoot.appendingPathComponent("Info.plist"),
-                    bundleRoot.appendingPathComponent("Resources/Info.plist")
-                ] {
-                    if let data = try? Data(contentsOf: plistCandidate) {
-                        fwInfoPlistData = data
-                        if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-                            if let id = plist["CFBundleIdentifier"] as? String, !id.isEmpty {
-                                fwBundleID = id
-                            }
-                            if let exe = plist["CFBundleExecutable"] as? String, !exe.isEmpty {
-                                fwExecName = exe
+                        var fwBundleID = defaultName
+                        var fwExecName = defaultName
+                        var fwInfoPlistData: Data? = nil
+                        for plistCandidate in [
+                            bundleRoot.appendingPathComponent("Info.plist"),
+                            bundleRoot.appendingPathComponent("Resources/Info.plist")
+                        ] {
+                            if let data = try? Data(contentsOf: plistCandidate) {
+                                fwInfoPlistData = data
+                                if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+                                    if let id = plist["CFBundleIdentifier"] as? String, !id.isEmpty { fwBundleID = id }
+                                    if let exe = plist["CFBundleExecutable"] as? String, !exe.isEmpty { fwExecName = exe }
+                                }
+                                break
                             }
                         }
-                        break
-                    }
-                }
 
-                let fwExecURL = bundleRoot.appendingPathComponent(fwExecName)
-                guard fm.fileExists(atPath: fwExecURL.path) else {
+                        let fwExecURL = bundleRoot.appendingPathComponent(fwExecName).resolvingSymlinksInPath()
+                        if fm.fileExists(atPath: fwExecURL.path), Self.isMachOFile(at: fwExecURL) {
+                            frameworkExecPaths.insert(fwExecURL.path)
+                            items.append(.framework(url, bundleRoot: bundleRoot, execURL: fwExecURL, bundleID: fwBundleID, execName: fwExecName, infoPlistData: fwInfoPlistData))
+                        }
+                    }
                     continue
                 }
 
+                let resolvedPath = url.resolvingSymlinksInPath().path
+                if frameworkExecPaths.contains(resolvedPath) {
+                    continue
+                }
+                if ext == "dylib" || Self.isMachOFile(at: url) {
+                    items.append(.binary(url))
+                }
+            }
+        }
+
+        // Remove any .binary entries that turned out to be framework executables discovered later
+        items.removeAll { item in
+            if case .binary(let u) = item {
+                return frameworkExecPaths.contains(u.resolvingSymlinksInPath().path)
+            }
+            return false
+        }
+
+        // Sort deepest first (bottom-up), then deterministic path order
+        items.sort { lhs, rhs in
+            if lhs.depth != rhs.depth { return lhs.depth > rhs.depth }
+            return lhs.path < rhs.path
+        }
+
+        for item in items {
+            switch item {
+            case .framework(_, let bundleRoot, let fwExecURL, let fwBundleID, let fwExecName, let fwInfoPlistData):
                 let fwCodeResources = try BundleSealer.generateCodeResources(
                     for: bundleRoot,
                     executableName: fwExecName,
                     writeToBundle: true,
                     sealNestedBundles: true
                 )
-
-                var fwData = try Data(contentsOf: fwExecURL)
+                var fwData = try Data(contentsOf: fwExecURL, options: .mappedIfSafe)
                 try sign(
                     binaryData: &fwData,
                     identifier: fwBundleID,
@@ -753,12 +820,12 @@ public final class GhostSigner: @unchecked Sendable {
                     isAdHoc: isAdHoc,
                     codeDirectoryMode: codeDirectoryMode
                 )
-                try fwData.write(to: fwExecURL)
-            } else if ext == "dylib" {
-                let dylibName = item.deletingPathExtension().lastPathComponent
+                try fwData.write(to: fwExecURL, options: .atomic)
+            case .binary(let binURL):
+                let binName = binURL.deletingPathExtension().lastPathComponent
                 try sign(
-                    binaryURL: item,
-                    identifier: dylibName,
+                    binaryURL: binURL,
+                    identifier: binName,
                     entitlements: nil,
                     cert: cert,
                     key: key,

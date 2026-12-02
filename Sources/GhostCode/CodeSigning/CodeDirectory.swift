@@ -146,7 +146,9 @@ public struct CodeDirectoryBuilder {
         isExecutableImage: Bool = false,
         getTaskAllow: Bool = false,
         isAdHoc: Bool = true,
-        hash: CodeDirectoryHash = .sha256
+        hash: CodeDirectoryHash = .sha256,
+        reusedCodeDirectory: Data? = nil,
+        dirtyPrefixBytes: Int? = nil
     ) -> Data {
         let version: UInt32 = CS.CS_SUPPORTSEXECSEG
         let actualCodeLimit = min(codeLimit ?? binaryData.count, binaryData.count)
@@ -231,6 +233,7 @@ public struct CodeDirectoryBuilder {
         )
 
         var blob = Data()
+        blob.reserveCapacity(totalLength)
         appendBigEndian(header.magic, to: &blob)
         appendBigEndian(header.length, to: &blob)
         appendBigEndian(header.version, to: &blob)
@@ -261,15 +264,74 @@ public struct CodeDirectoryBuilder {
             blob.append(slot)
         }
 
-        // Code slots: hash each page of binary up to codeLimit
-        for slotIndex in 0..<nCodeSlots {
-            let start = slotIndex * pageSize
-            let end = min(start + pageSize, actualCodeLimit)
-            let pageSlice = binaryData.subdata(in: start..<end)
-            blob.append(hash.hash(pageSlice))
+        // Pre-allocate code slot storage once and hash pages directly with zero per-page Data copies
+        blob.count = totalLength
+
+        var slotsToHash = nCodeSlots
+        if let reusedCD = reusedCodeDirectory,
+           let dirtyBytes = dirtyPrefixBytes,
+           dirtyBytes >= 0,
+           reusedCD.count == totalLength {
+            let dirtySlots = min(nCodeSlots, max(1, (dirtyBytes + pageSize - 1) / pageSize))
+            if dirtySlots < nCodeSlots {
+                let copyStart = hashOffset + dirtySlots * hashSize
+                let copyCount = (nCodeSlots - dirtySlots) * hashSize
+                blob.withUnsafeMutableBytes { outRaw in
+                    reusedCD.withUnsafeBytes { prevRaw in
+                        if let dst = outRaw.baseAddress, let src = prevRaw.baseAddress {
+                            dst.advanced(by: copyStart).copyMemory(
+                                from: src.advanced(by: copyStart),
+                                byteCount: copyCount
+                            )
+                        }
+                    }
+                }
+                slotsToHash = dirtySlots
+            }
+        }
+
+        if slotsToHash > 0 {
+            blob.withUnsafeMutableBytes { outRaw in
+                binaryData.withUnsafeBytes { inRaw in
+                    guard let outBase = outRaw.baseAddress, let inBase = inRaw.baseAddress else { return }
+                    let dst = SendableMutableRawPtr(ptr: outBase.advanced(by: hashOffset))
+                    let src = SendableConstRawPtr(ptr: inBase)
+                    let useSHA1 = (hash == .sha1)
+
+                    @Sendable func hashSlot(_ slotIndex: Int) {
+                        let start = slotIndex * pageSize
+                        let end = min(start + pageSize, actualCodeLimit)
+                        let slice = UnsafeRawBufferPointer(start: src.ptr.advanced(by: start), count: end - start)
+                        let slotDst = dst.ptr.advanced(by: slotIndex * hashSize)
+                        if useSHA1 {
+                            CryptoHelpers.sha1(into: slotDst, buffer: slice)
+                        } else {
+                            CryptoHelpers.sha256(into: slotDst, buffer: slice)
+                        }
+                    }
+
+                    if slotsToHash >= 64 {
+                        DispatchQueue.concurrentPerform(iterations: slotsToHash) { slotIndex in
+                            hashSlot(slotIndex)
+                        }
+                    } else {
+                        for slotIndex in 0..<slotsToHash {
+                            hashSlot(slotIndex)
+                        }
+                    }
+                }
+            }
         }
 
         return blob
+    }
+
+    private struct SendableMutableRawPtr: @unchecked Sendable {
+        let ptr: UnsafeMutableRawPointer
+    }
+
+    private struct SendableConstRawPtr: @unchecked Sendable {
+        let ptr: UnsafeRawPointer
     }
 
     public static func sha256(_ data: Data) -> Data {

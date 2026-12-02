@@ -5,18 +5,66 @@ import CryptoKit
 
 public enum CryptoHelpers {
     public static func sha256(_ data: Data) -> Data {
+        data.withUnsafeBytes { sha256($0) }
+    }
+
+    public static func sha256(_ buffer: UnsafeRawBufferPointer) -> Data {
         #if canImport(CryptoKit)
-        return Data(CryptoKit.SHA256.hash(data: data))
+        return Data(CryptoKit.SHA256.hash(bufferPointer: buffer))
         #else
-        return NativeSHA256.hash(data)
+        return NativeSHA256.hash(Data(buffer))
+        #endif
+    }
+
+    public static func sha256(into destination: UnsafeMutableRawPointer, buffer: UnsafeRawBufferPointer) {
+        #if canImport(CryptoKit)
+        var hasher = CryptoKit.SHA256()
+        hasher.update(bufferPointer: buffer)
+        let digest = hasher.finalize()
+        withUnsafeBytes(of: digest) { src in
+            if let base = src.baseAddress {
+                destination.copyMemory(from: base, byteCount: 32)
+            }
+        }
+        #else
+        let digest = NativeSHA256.hash(Data(buffer))
+        digest.withUnsafeBytes { src in
+            if let base = src.baseAddress {
+                destination.copyMemory(from: base, byteCount: 32)
+            }
+        }
         #endif
     }
 
     public static func sha1(_ data: Data) -> Data {
+        data.withUnsafeBytes { sha1($0) }
+    }
+
+    public static func sha1(_ buffer: UnsafeRawBufferPointer) -> Data {
         #if canImport(CryptoKit)
-        return Data(Insecure.SHA1.hash(data: data))
+        return Data(Insecure.SHA1.hash(bufferPointer: buffer))
         #else
-        return NativeSHA1.hash(data)
+        return NativeSHA1.hash(Data(buffer))
+        #endif
+    }
+
+    public static func sha1(into destination: UnsafeMutableRawPointer, buffer: UnsafeRawBufferPointer) {
+        #if canImport(CryptoKit)
+        var hasher = Insecure.SHA1()
+        hasher.update(bufferPointer: buffer)
+        let digest = hasher.finalize()
+        withUnsafeBytes(of: digest) { src in
+            if let base = src.baseAddress {
+                destination.copyMemory(from: base, byteCount: 20)
+            }
+        }
+        #else
+        let digest = NativeSHA1.hash(Data(buffer))
+        digest.withUnsafeBytes { src in
+            if let base = src.baseAddress {
+                destination.copyMemory(from: base, byteCount: 20)
+            }
+        }
         #endif
     }
 }
