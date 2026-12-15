@@ -112,7 +112,6 @@ public final class MachOWriter: @unchecked Sendable {
             throw Error.linkeditSegmentNotFound
         }
 
-        // 3. Determine Base Binary End (strip existing signature if present)
         let binaryBaseEnd: Int
         if let existingDataoff, let codeSignatureCmdOffset {
             guard Int(existingDataoff) <= data.count else {
@@ -124,13 +123,11 @@ public final class MachOWriter: @unchecked Sendable {
             binaryBaseEnd = data.count
         }
 
-        // 4. Align Signature Offset to 16 bytes
         let alignedSignatureOffset = (binaryBaseEnd + 15) & ~15
         guard alignedSignatureOffset <= UInt32.max else {
             throw Error.offsetOverflow
         }
 
-        // Truncate back to binary base and insert padding up to aligned offset
         if data.count > binaryBaseEnd {
             data.removeSubrange(binaryBaseEnd..<data.count)
         }
@@ -139,29 +136,25 @@ public final class MachOWriter: @unchecked Sendable {
             data.append(Data(repeating: 0, count: paddingCount))
         }
 
-        // 5. Append Signature Data
         data.append(signatureData)
         let newFileSize = data.count
 
-        // 6. Update __LINKEDIT segment filesize and vmsize
         guard UInt64(newFileSize) >= linkeditFileoff else {
             throw Error.malformedLoadCommands
         }
         let newLinkeditFilesize = UInt64(newFileSize) - linkeditFileoff
 
-        // Page alignment: 16KB (0x4000) for iOS ARM64 or 4KB (0x1000) for macOS x86_64
         let pageSize: UInt64 = (linkeditVmsize > 0 && linkeditVmsize % 0x4000 == 0) ? 0x4000 : 0x1000
         let newLinkeditVmsize = (newLinkeditFilesize + (pageSize - 1)) & ~(pageSize - 1)
 
         data.writeUnaligned(newLinkeditVmsize, at: linkeditOffset + 32)
         data.writeUnaligned(newLinkeditFilesize, at: linkeditOffset + 48)
 
-        // 7. Update or Insert LC_CODE_SIGNATURE command
         if let codeSignatureCmdOffset {
             data.writeUnaligned(UInt32(alignedSignatureOffset), at: codeSignatureCmdOffset + 8)
             data.writeUnaligned(UInt32(signatureData.count), at: codeSignatureCmdOffset + 12)
         } else {
-            // Need 16 bytes to append a new linkedit_data_command
+            
             guard loadCommandsEnd + 16 <= minDataFileOffset, loadCommandsEnd + 16 <= data.count else {
                 throw Error.insufficientHeaderSpace
             }
